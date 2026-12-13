@@ -19,6 +19,14 @@ import { nearestStops, planJourneys } from './journey.js';
 const LOCATOR_HASH = '4d5af2578d1f42adabc3165aa4456953';
 const API_ROOT = `https://nimbus.wialon.com/api/locator/${LOCATOR_HASH}`;
 const REFRESH_MS = 30_000;
+const CITY_CENTER = { latitude: 39.776, longitude: 30.52 };
+const CITY_RADIUS_KM = 35;
+const NEAREST_MAX_KM = 1.5;
+const USER_LOCATION_FRESH_MS = 2 * 60_000;
+// Durak/hat verisi ~2 MB ve sunucu sıkıştırmıyor/önbelleğe izin vermiyor: telefonda saklayıp arkada yeniliyoruz.
+const DATA_CACHE = 'eskisehir-transit-data-v1';
+const DATA_CACHE_KEY = '/__transit-data.json';
+const DATA_MAX_AGE_MS = 12 * 60 * 60_000;
 const $ = (selector) => document.querySelector(selector);
 
 const state = {
@@ -48,7 +56,10 @@ const state = {
   mapFavoritesOnly: false,
   toastTimer: null,
   refreshTimer: null,
-  requestId: 0
+  requestId: 0,
+  userLocation: null,
+  nearestStop: null,
+  locating: false
 };
 
 function readStored(key, fallback) {
@@ -70,6 +81,27 @@ function cleanText(value) {
   const text = String(value ?? '').normalize('NFC').trim();
   if (!text || text.includes('\uFFFD') || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text)) return '';
   return text;
+}
+
+const searchKeys = new WeakMap();
+
+function searchKey(value) {
+  return String(value ?? '')
+    .toLocaleLowerCase('tr-TR')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ı/g, 'i')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function itemSearchKey(item, text) {
+  let key = searchKeys.get(item);
+  if (key === undefined) {
+    key = ` ${searchKey(text)} `;
+    searchKeys.set(item, key);
+  }
+  return key;
 }
 
 function setStatus(text, kind = '') {
@@ -167,7 +199,8 @@ function syncMap() {
       favoritesOnly: state.mapFavoritesOnly,
       origin: state.originPoint,
       destination: state.destinationPoint,
-      pickMode: state.mapPickMode
+      pickMode: state.mapPickMode,
+      showNearest: state.mode === 'home' && state.activePanel === 'map'
     });
   }
   const select = $('#route-select');
@@ -275,10 +308,16 @@ function routeResultButton(route) {
 }
 
 function matches(query) {
-  const normalized = query.toLocaleLowerCase('tr-TR').trim();
-  if (!normalized) return { stops: [], routes: [] };
-  const stops = state.stops.filter((stop) => `${stopLabel(stop)} ${stopDescription(stop)}`.toLocaleLowerCase('tr-TR').includes(normalized));
-  const routes = state.routes.filter((route) => `${routeLabel(route)} ${routeDescription(route)}`.toLocaleLowerCase('tr-TR').includes(normalized));
+  const words = searchKey(query).split(' ').filter(Boolean);
+  if (!words.length) return { stops: [], routes: [] };
+  const hit = (key) => words.every((word) => key.includes(word));
+  // Tam numara eşleşmesi (ör. "114" durağı, "20s" hattı) listenin başına gelsin.
+  const exactFirst = (items, label) => {
+    const exact = words.length === 1 ? items.filter((item) => searchKey(label(item)) === words[0]) : [];
+    return exact.length ? [...exact, ...items.filter((item) => !exact.includes(item))] : items;
+  };
+  const stops = exactFirst(state.stops.filter((stop) => hit(itemSearchKey(stop, `${stopLabel(stop)} ${stopDescription(stop)}`))), stopLabel);
+  const routes = exactFirst(state.routes.filter((route) => hit(itemSearchKey(route, `${routeLabel(route)} ${routeDescription(route)}`))), routeLabel);
   return { stops, routes };
 }
 
@@ -590,6 +629,13 @@ function planJourney() {
     calculateJourney();
     return;
   }
+  if (state.userLocation && Date.now() - state.userLocation.at < USER_LOCATION_FRESH_MS) {
+    state.originPoint = { latitude: state.userLocation.latitude, longitude: state.userLocation.longitude };
+    state.originSource = 'Mevcut konumunuz';
+    syncMap();
+    calculateJourney();
+    return;
+  }
   if (!navigator.geolocation) {
     pickOriginOnMap();
     return;
@@ -637,7 +683,7 @@ function beginRefreshing(stopId) {
   clearInterval(state.refreshTimer);
   loadArrivals(stopId);
   state.refreshTimer = setInterval(() => {
-    if (state.mode === 'stop' && String(state.selectedStop?.id) === String(stopId) && navigator.onLine) loadArrivals(stopId);
+    if (state.mode === 'stop' && String(state.selectedStop?.id) === String(stopId) && navigator.onLine && document.visibilityState === 'visible') loadArrivals(stopId);
   }, REFRESH_MS);
 }
 
@@ -724,6 +770,60 @@ function toggleFavoriteRoute() {
   renderPanel();
 }
 
+function nearestStopTo(point) {
+  let best = null;
+  for (const stop of state.stops) {
+    const coordinates = stopCoordinates(stop);
+    if (!coordinates) continue;
+    const distance = haversineKm(point, coordinates);
+    if (!best || distance < best.distanceKm) best = { stop, distanceKm: distance };
+  }
+  return best && best.distanceKm <= NEAREST_MAX_KM ? best : null;
+}
+
+function rememberUserLocation(position) {
+  const point = { latitude: position.coords.latitude, longitude: position.coords.longitude };
+  if (haversineKm(CITY_CENTER, point) > CITY_RADIUS_KM) return false;
+  state.userLocation = { ...point, accuracy: position.coords.accuracy, at: Date.now() };
+  state.nearestStop = nearestStopTo(point);
+  state.map?.showUser(state.userLocation, state.nearestStop);
+  return true;
+}
+
+function locateUser({ auto = false } = {}) {
+  if (!state.map || state.locating) return;
+  if (!navigator.geolocation) {
+    if (!auto) announce('Bu cihaz konum bulmayı desteklemiyor.');
+    return;
+  }
+  state.locating = true;
+  state.map.setLocating(true);
+  navigator.geolocation.getCurrentPosition((position) => {
+    state.locating = false;
+    state.map.setLocating(false);
+    if (!rememberUserLocation(position)) {
+      if (!auto) announce('Konumunuz Eskişehir dışında görünüyor.');
+      return;
+    }
+    if (auto) {
+      // Kullanıcı bu arada haritayı kaydırdıysa ya da bir şey seçtiyse ekranı zıplatma.
+      if (state.mode === 'home' && state.mapPickMode === 'browse') state.map.focusUser({ onlyIfUntouched: true });
+    } else {
+      if (state.mode !== 'home') goHome();
+      state.map.focusUser();
+      if (!state.nearestStop) announce('Yakınınızda durak bulamadık.');
+    }
+    syncMap();
+  }, (error) => {
+    state.locating = false;
+    state.map.setLocating(false);
+    if (auto) return;
+    announce(error.code === 1
+      ? 'Konum izni kapalı. Ayarlar › Gizlilik › Konum Servisleri’nden izin verebilirsiniz.'
+      : 'Konumunuz alınamadı. Biraz sonra yeniden deneyin.');
+  }, { enableHighAccuracy: true, timeout: 12_000, maximumAge: 30_000 });
+}
+
 function findNearby() {
   if (!state.stops.length) {
     announce('Durak bilgileri henüz yüklenmedi.');
@@ -738,6 +838,7 @@ function findNearby() {
   button.querySelector('span').textContent = 'Konumunuz alınıyor…';
   navigator.geolocation.getCurrentPosition((position) => {
     const origin = { latitude: position.coords.latitude, longitude: position.coords.longitude };
+    rememberUserLocation(position);
     state.originPoint = origin;
     state.originSource = 'Mevcut konumunuz';
     state.mapPickMode = 'browse';
@@ -862,6 +963,52 @@ $('#text-size-button').addEventListener('click', () => {
 });
 
 window.addEventListener('online', renderTop);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+  if (state.mode === 'stop' && state.selectedStop && !state.arrivalsLoading && (!state.lastUpdate || Date.now() - state.lastUpdate > 10_000)) {
+    loadArrivals(state.selectedStop.id);
+  }
+});
+
+async function readCachedData() {
+  if (!('caches' in window)) return null;
+  try {
+    const cache = await caches.open(DATA_CACHE);
+    const response = await cache.match(DATA_CACHE_KEY);
+    if (!response) return null;
+    const savedAt = Number(response.headers.get('x-saved-at')) || 0;
+    const data = await response.json();
+    return Array.isArray(data?.stops) && data.stops.length ? { data, savedAt } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedData(data) {
+  if (!('caches' in window) || !Array.isArray(data?.stops) || !data.stops.length) return;
+  try {
+    const cache = await caches.open(DATA_CACHE);
+    await cache.put(DATA_CACHE_KEY, new Response(JSON.stringify(data), {
+      headers: { 'content-type': 'application/json', 'x-saved-at': String(Date.now()) }
+    }));
+  } catch {
+    // Depolama doluysa ya da kapalıysa uygulama ağdan çalışmaya devam eder.
+  }
+}
+
+async function loadTransitData() {
+  const cached = await readCachedData();
+  if (cached) {
+    if (Date.now() - cached.savedAt > DATA_MAX_AGE_MS) {
+      // Ekran açıldıktan sonra sessizce yenile; yeni veri bir sonraki açılışta kullanılır.
+      setTimeout(() => fetchJson('/data').then(writeCachedData).catch(() => {}), 5000);
+    }
+    return cached.data;
+  }
+  const data = await fetchJson('/data');
+  writeCachedData(data);
+  return data;
+}
 window.addEventListener('offline', () => setStatus('İnternet bağlantısı yok', 'error'));
 
 async function init() {
@@ -873,7 +1020,7 @@ async function init() {
   }
 
   try {
-    const data = await fetchJson('/data');
+    const data = await loadTransitData();
     state.stops = Array.isArray(data.stops) ? data.stops : [];
     state.routes = Array.isArray(data.routes) ? data.routes : [];
     state.patterns = Array.isArray(data.patterns) ? data.patterns : [];
@@ -883,13 +1030,14 @@ async function init() {
     render();
     try {
       const { createTransitMap } = await import('./map.js');
-      state.map = createTransitMap({ element: $('#transit-map'), stops: state.stops, onSelectStop: selectStop, onPickPoint: handleMapPoint });
+      state.map = createTransitMap({ element: $('#transit-map'), stops: state.stops, onSelectStop: selectStop, onPickPoint: handleMapPoint, onLocate: () => locateUser() });
       syncMap();
       const params = new URLSearchParams(location.search);
       const stopId = params.get('stop');
       const routeId = params.get('route');
       if (stopId && stopById(stopId)) selectStop(stopId);
       else if (routeId && routeById(routeId)) selectRoute(routeId);
+      locateUser({ auto: true });
     } catch {
       $('#transit-map').innerHTML = '<p class="map-unavailable">Harita şu anda yüklenemedi. Durak aramayı kullanabilirsiniz.</p>';
     }

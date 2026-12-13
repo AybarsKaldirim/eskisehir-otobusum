@@ -1,12 +1,12 @@
-const CACHE_NAME = 'eskisehir-ulasim-shell-v12-vercel';
-const SHELL = ['/', '/index.html', '/styles.css?v=ios-clean-1', '/ios.css?v=5', '/app.js?v=clean-2', '/map.js', '/journey.js', '/manifest.webmanifest', '/icon.svg', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png'];
+const CACHE_NAME = 'eskisehir-ulasim-shell-v13-konum';
+const SHELL = ['/', '/index.html', '/styles.css?v=ios-clean-2', '/ios.css?v=5', '/app.js?v=clean-3', '/map.js', '/journey.js', '/manifest.webmanifest', '/icon.svg', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key.startsWith('eskisehir-ulasim-shell') && key !== CACHE_NAME).map((key) => caches.delete(key)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', (event) => {

@@ -398,3 +398,29 @@ body.large-text .result-copy span, body.large-text .field-help { font-size: 19px
   .map-filter-button { padding-inline: 6px; font-size: 12px; }
   .journey-points { grid-template-columns: 1fr; }
 }
+
+/* Konum: mavi nokta, "konumuma git" düğmesi, en yakın durak kartı */
+.user-location-wrap { background: none; border: 0; }
+.user-location-dot { position: relative; display: block; width: 20px; height: 20px; margin: 3px; border: 3px solid #fff; border-radius: 50%; background: var(--blue-strong); box-shadow: 0 1px 6px #14243a88; }
+.user-location-dot::after { content: ""; position: absolute; inset: -9px; border-radius: 50%; background: #0757b540; animation: user-pulse 2s ease-out infinite; }
+@keyframes user-pulse { from { transform: scale(.5); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .user-location-dot::after { animation: none; opacity: .5; } }
+.map-locate-control { border: 0 !important; box-shadow: 0 2px 10px #14243a40 !important; }
+.map-locate-button { display: grid; place-items: center; width: 46px; height: 46px; padding: 0; border: 0; border-radius: 4px; background: #fff; color: var(--blue-strong); cursor: pointer; }
+.map-locate-button svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; }
+.map-locate-button circle:first-child { fill: currentColor; }
+.map-locate-button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.map-locate-button.is-locating svg { animation: locate-spin 1.1s linear infinite; }
+@keyframes locate-spin { to { transform: rotate(360deg); } }
+.map-stop-pin.is-nearest { background: var(--green); color: #fff; box-shadow: 0 0 0 3px #fff, 0 0 0 6px var(--green), 0 3px 10px #14243a77; }
+.map-nearest-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; width: min(380px, calc(100vw - 100px)); min-height: 64px; padding: 9px 11px; border: 2px solid var(--green); border-radius: 16px; background: #fffffff5; color: var(--ink); box-shadow: 0 6px 22px #14243a33; text-align: left; font: inherit; cursor: pointer; }
+.map-nearest-card[hidden] { display: none; }
+.map-nearest-card:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.map-nearest-number { display: grid; place-items: center; min-width: 44px; height: 44px; padding: 0 5px; border-radius: 50%; background: var(--green); color: #fff; font-size: 13px; font-weight: 900; }
+.map-nearest-copy { display: grid; min-width: 0; line-height: 1.25; }
+.map-nearest-copy small { color: var(--green); font-size: 12px; font-weight: 800; }
+.map-nearest-copy strong { overflow: hidden; font-size: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.map-nearest-copy span { color: var(--ink-soft); font-size: 12px; }
+.map-nearest-arrow { color: var(--green); font-size: 28px; font-weight: 700; }
+body.large-text .map-nearest-copy strong { font-size: 19px; }
+body.large-text .map-nearest-copy small, body.large-text .map-nearest-copy span { font-size: 14px; }
