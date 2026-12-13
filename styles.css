@@ -424,3 +424,64 @@ body.large-text .result-copy span, body.large-text .field-help { font-size: 19px
 .map-nearest-arrow { color: var(--green); font-size: 28px; font-weight: 700; }
 body.large-text .map-nearest-copy strong { font-size: 19px; }
 body.large-text .map-nearest-copy small, body.large-text .map-nearest-copy span { font-size: 14px; }
+
+/* Ev / İş kısayolları */
+.place-shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 14px; }
+.place-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; min-width: 0; border: 2px solid var(--green); border-radius: 14px; background: #fff; overflow: hidden; }
+.place-go { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 60px; padding: 8px 10px; border: 0; background: #e8f5ef; color: var(--ink); text-align: left; font: inherit; cursor: pointer; }
+.place-go svg, .place-empty-title svg { flex: none; width: 28px; height: 28px; fill: none; stroke: var(--green); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.place-go span { display: grid; min-width: 0; }
+.place-go strong { color: #075a40; font-size: 18px; }
+.place-go small { overflow: hidden; color: var(--ink-soft); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.place-edit { padding: 0 10px; border: 0; border-left: 1px solid #c8e3d6; background: #fff; color: var(--blue); font-size: 13px; font-weight: 800; cursor: pointer; }
+.place-card.is-empty { display: block; padding: 9px; border: 1px dashed #8fb3a3; background: #f7fbf9; }
+.place-empty-title { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; color: var(--ink); font-size: 15px; font-weight: 800; }
+.place-empty-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.place-empty-actions button { flex: 1 1 auto; min-height: 42px; padding: 6px 9px; border: 1px solid var(--blue); border-radius: 10px; background: #fff; color: var(--blue); font-size: 14px; font-weight: 800; cursor: pointer; }
+.place-empty-actions .place-delete { border-color: var(--red); color: var(--red); }
+.place-go:focus-visible, .place-edit:focus-visible, .place-empty-actions button:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
+body.large-text .place-go strong { font-size: 21px; }
+body.large-text .place-go small, body.large-text .place-empty-actions button { font-size: 16px; }
+@media (max-width: 700px) { .place-shortcuts { grid-template-columns: 1fr; gap: 7px; margin-bottom: 10px; } .place-go { min-height: 54px; } }
+
+/* Haritada Ev / İş işareti ve öneri kartı */
+.place-marker-wrap { background: none; border: 0; }
+.place-marker { display: grid; place-items: center; width: 40px; height: 40px; border: 3px solid #fff; border-radius: 12px; background: var(--green); color: #fff; box-shadow: 0 2px 8px #14243a77; font-size: 13px; font-weight: 900; }
+.place-marker-work { background: #6b3fa0; }
+.map-cards { display: grid; gap: 8px; }
+.map-suggestion-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; width: min(380px, calc(100vw - 100px)); min-height: 64px; padding: 9px 11px; border: 0; border-radius: 16px; background: var(--blue); color: #fff; box-shadow: 0 6px 22px #14243a44; text-align: left; font: inherit; cursor: pointer; }
+.map-suggestion-card[hidden] { display: none; }
+.map-suggestion-card:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.map-suggestion-badge { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: var(--yellow); color: var(--blue); font-size: 14px; font-weight: 900; }
+.map-suggestion-card .map-nearest-copy small { color: var(--yellow); }
+.map-suggestion-card .map-nearest-copy span { color: #d7e3f2; }
+.map-suggestion-card .map-nearest-arrow { color: var(--yellow); }
+body.large-text .map-suggestion-card .map-nearest-copy strong { font-size: 19px; }
+
+/* Otobüse dokununca: tıklanabilir geliş kartı, yön kutusu, güzergâh durumu, haritada yön okları */
+button.arrival-card { width: 100%; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+button.arrival-card:hover { border-color: var(--blue-strong); background: #f9fbff; }
+button.arrival-card:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.arrival-more { margin-left: auto; color: var(--blue-strong); font-weight: 800; }
+.direction-box { display: flex; align-items: center; gap: 12px; margin: 12px 0; padding: 12px 14px; border-radius: 14px; background: var(--blue); color: #fff; }
+.direction-arrow { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 50%; background: var(--yellow); color: var(--blue); font-size: 26px; font-weight: 900; }
+.direction-box > span:last-child { display: grid; min-width: 0; }
+.direction-box small { color: var(--yellow); font-size: 13px; font-weight: 800; }
+.direction-box strong { font-size: 19px; overflow-wrap: anywhere; }
+.direction-box span span { color: #d7e3f2; font-size: 13px; }
+.route-stop { position: relative; }
+.route-stop-dot { display: none; }
+.route-stop.is-passed { opacity: .5; background: #f2f5f8; }
+.route-stop.is-boarding { border: 2px solid var(--green); background: #e8f5ef; }
+.route-stop.is-boarding .stop-number { background: var(--green); color: #fff; }
+.route-stop-time { flex: none; margin-left: auto; color: var(--blue); font-size: 17px; font-weight: 900; }
+.route-arrow-wrap { background: none; border: 0; }
+.route-arrow { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: #0757b5; box-shadow: 0 0 0 2px #fff; }
+.route-arrow svg { width: 13px; height: 13px; fill: #fff; stroke: #fff; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+body.large-text .direction-box strong { font-size: 22px; }
+body.large-text .route-stop-time { font-size: 20px; }
+@media (max-width: 700px) {
+  /* Hat açıkken haritaya yer kalsın: panel daha kısa, geri tuşu varken "Hat seçimini kaldır" gizli. */
+  body[data-panel="route"] .panel-section { max-height: 42dvh; }
+  body[data-panel="route"] .clear-route-button { display: none; }
+}

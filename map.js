@@ -98,7 +98,10 @@ function formatWalk(km) {
   return `${formatDistance(km)} · ${walkMinutes(km)} dk yürüme`;
 }
 
-export function createTransitMap({ element, stops, onSelectStop, onPickPoint, onLocate }) {
+const PICK_MODES = new Set(['origin', 'destination', 'home', 'work']);
+const PLACE_LABELS = { home: 'Ev', work: 'İş' };
+
+export function createTransitMap({ element, stops, onSelectStop, onPickPoint, onLocate, onSuggestion }) {
   const L = window.L;
   if (!L || typeof L.markerClusterGroup !== 'function') {
     element.innerHTML = '<p class="map-unavailable">Harita şu anda yüklenemedi. Durak aramayı kullanabilirsiniz.</p>';
@@ -149,21 +152,32 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
   new LocateControl().addTo(map);
 
   let nearestCard = null;
-  const NearestControl = L.Control.extend({
+  let suggestionCard = null;
+  const CardsControl = L.Control.extend({
     options: { position: 'bottomleft' },
     onAdd() {
-      nearestCard = L.DomUtil.create('button', 'map-nearest-card');
+      const wrap = L.DomUtil.create('div', 'map-cards');
+      suggestionCard = L.DomUtil.create('button', 'map-suggestion-card', wrap);
+      suggestionCard.type = 'button';
+      suggestionCard.hidden = true;
+      nearestCard = L.DomUtil.create('button', 'map-nearest-card', wrap);
       nearestCard.type = 'button';
       nearestCard.hidden = true;
-      L.DomEvent.disableClickPropagation(nearestCard);
+      L.DomEvent.disableClickPropagation(wrap);
+      L.DomEvent.disableScrollPropagation(wrap);
       L.DomEvent.on(nearestCard, 'click', (event) => {
         L.DomEvent.preventDefault(event);
         if (nearestStopId != null) onSelectStop(nearestStopId);
       });
-      return nearestCard;
+      L.DomEvent.on(suggestionCard, 'click', (event) => {
+        L.DomEvent.preventDefault(event);
+        if (typeof onSuggestion === 'function') onSuggestion();
+      });
+      return wrap;
     }
   });
-  new NearestControl().addTo(map);
+  new CardsControl().addTo(map);
+  let suggestionContent = null;
 
   const stopLayer = L.markerClusterGroup({
     maxClusterRadius: 42,
@@ -175,8 +189,11 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
     chunkedLoading: true
   }).addTo(map);
   const routeLayer = L.layerGroup().addTo(map);
+  const arrowLayer = L.layerGroup().addTo(map);
   const endpointLayer = L.layerGroup().addTo(map);
   const userLayer = L.layerGroup().addTo(map);
+  const placeLayer = L.layerGroup().addTo(map);
+  let previousPlacesKey = '';
   let userPoint = null;
   let nearestStopId = null;
   let nearestInfo = null;
@@ -231,8 +248,37 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
     stopLayer.addLayers(markers);
   }
 
+  function drawDirectionArrows(points) {
+    // Ok aralığı ekran pikseline göre: her yakınlaştırmada yeniden dizilir, üst üste binmez.
+    arrowLayer.clearLayers();
+    if (!points || points.length < 2) return;
+    const zoom = map.getZoom();
+    const projected = points.map((point) => map.project(point, zoom));
+    const SPACING = 90;
+    let next = SPACING / 2;
+    let walked = 0;
+    for (let i = 1; i < projected.length; i++) {
+      const a = projected[i - 1];
+      const b = projected[i];
+      const segment = a.distanceTo(b);
+      while (segment > 0 && walked + segment >= next) {
+        const t = (next - walked) / segment;
+        const at = map.unproject(L.point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t), zoom);
+        const degrees = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
+        L.marker(at, {
+          icon: L.divIcon({ className: 'route-arrow-wrap', html: `<span class="route-arrow" style="transform: rotate(${degrees.toFixed(1)}deg)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4.5 15 10l-9 5.5z"></path></svg></span>`, iconSize: [20, 20], iconAnchor: [10, 10] }),
+          interactive: false,
+          keyboard: false
+        }).addTo(arrowLayer);
+        next += SPACING;
+      }
+      walked += segment;
+    }
+  }
+
   function drawRoute(route) {
     routeLayer.clearLayers();
+    arrowLayer.clearLayers();
     routePoints = [];
     if (!route) return;
     routePoints = decodePolyline(route.path);
@@ -241,20 +287,21 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
     }
     if (routePoints.length >= 2) {
       L.polyline(routePoints, {
-        color: '#0757b5',
-        weight: 6,
-        opacity: 0.9,
-        lineCap: 'round',
-        lineJoin: 'round'
-      }).addTo(routeLayer);
-      L.polyline(routePoints, {
         color: '#fff',
-        weight: 2,
-        opacity: 0.82,
+        weight: 12,
+        opacity: 0.85,
         interactive: false,
         lineCap: 'round',
         lineJoin: 'round'
       }).addTo(routeLayer);
+      L.polyline(routePoints, {
+        color: '#0757b5',
+        weight: 7,
+        opacity: 0.95,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }).addTo(routeLayer);
+      drawDirectionArrows(routePoints);
     }
   }
 
@@ -273,7 +320,39 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
     }
   }
 
+  function renderSuggestionCard() {
+    if (!suggestionCard) return;
+    if (!suggestionContent || !nearestVisible || pickMode !== 'browse') {
+      suggestionCard.hidden = true;
+      return;
+    }
+    const { kicker, title, detail, label } = suggestionContent;
+    suggestionCard.hidden = false;
+    suggestionCard.setAttribute('aria-label', `${kicker}. ${title}. ${detail}. Ayrıntı için dokunun.`);
+    suggestionCard.innerHTML = `<span class="map-suggestion-badge">${escapeHtml(label)}</span><span class="map-nearest-copy"><small>${escapeHtml(kicker)}</small><strong>${escapeHtml(title)}</strong><span>${escapeHtml(detail)}</span></span><span class="map-nearest-arrow" aria-hidden="true">›</span>`;
+  }
+
+  function drawPlaces(places) {
+    const key = ['home', 'work'].map((type) => places?.[type] ? `${places[type].latitude},${places[type].longitude}` : '').join('|');
+    if (key === previousPlacesKey) return;
+    previousPlacesKey = key;
+    placeLayer.clearLayers();
+    for (const type of ['home', 'work']) {
+      const place = places?.[type];
+      if (!place || !Number.isFinite(place.latitude) || !Number.isFinite(place.longitude)) continue;
+      L.marker([place.latitude, place.longitude], {
+        icon: L.divIcon({ className: 'place-marker-wrap', html: `<span class="place-marker place-marker-${type}">${PLACE_LABELS[type]}</span>`, iconSize: [40, 40], iconAnchor: [20, 20] }),
+        title: PLACE_LABELS[type],
+        alt: PLACE_LABELS[type],
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: 800
+      }).addTo(placeLayer);
+    }
+  }
+
   function renderNearestCard() {
+    renderSuggestionCard();
     if (!nearestCard) return;
     if (!nearestInfo || !nearestVisible || pickMode !== 'browse') {
       nearestCard.hidden = true;
@@ -290,6 +369,10 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
     return window.matchMedia('(max-width: 700px)').matches;
   }
 
+  map.on('zoomend', () => {
+    if (routePoints.length > 1) drawDirectionArrows(routePoints);
+  });
+
   map.on('click', (event) => {
     if (pickMode !== 'browse' && typeof onPickPoint === 'function') onPickPoint({ latitude: event.latlng.lat, longitude: event.latlng.lng });
   });
@@ -300,6 +383,10 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
   requestAnimationFrame(() => map.invalidateSize({ pan: false }));
 
   return {
+    setSuggestion(content) {
+      suggestionContent = content || null;
+      renderSuggestionCard();
+    },
     setLocating(active) {
       if (!locateButton) return;
       locateButton.classList.toggle('is-locating', Boolean(active));
@@ -343,13 +430,14 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
       });
       return true;
     },
-    update({ route = null, selectedStop = null, favorites = [], favoritesOnly = false, origin = null, destination = null, pickMode: requestedPickMode = 'browse', showNearest = true } = {}) {
+    update({ route = null, selectedStop = null, favorites = [], favoritesOnly = false, origin = null, destination = null, pickMode: requestedPickMode = 'browse', showNearest = true, places = null } = {}) {
       favoriteIds = new Set([...favorites].map(String));
       showFavoritesOnly = favoritesOnly;
       selectedStopId = selectedStop == null ? null : String(selectedStop);
-      pickMode = requestedPickMode === 'origin' || requestedPickMode === 'destination' ? requestedPickMode : 'browse';
+      pickMode = PICK_MODES.has(requestedPickMode) ? requestedPickMode : 'browse';
       nearestVisible = Boolean(showNearest);
       renderNearestCard();
+      drawPlaces(places);
       const routeId = route == null ? null : String(route.id);
       const routeChanged = routeId !== currentRouteId;
       const favoritesKey = [...favoriteIds].sort().join(',');
@@ -357,7 +445,7 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
       const endpointKey = [origin?.latitude, origin?.longitude, destination?.latitude, destination?.longitude].join('|');
       const endpointsChanged = endpointKey !== previousEndpointKey;
       element.classList.toggle('is-picking-origin', pickMode === 'origin');
-      element.classList.toggle('is-picking-destination', pickMode === 'destination');
+      element.classList.toggle('is-picking-destination', pickMode === 'destination' || pickMode === 'home' || pickMode === 'work');
 
       if (routeChanged) {
         currentRoute = route;
@@ -368,7 +456,11 @@ export function createTransitMap({ element, stops, onSelectStop, onPickPoint, on
       if (endpointsChanged) drawEndpoints(origin, destination);
 
       if (routeChanged && routePoints.length > 1) {
-        map.fitBounds(L.latLngBounds(routePoints), { padding: [32, 32], maxZoom: 14, animate: false });
+        // Telefonda üstte arama kutuları, altta panel var: güzergâhı aradaki görünür alana sığdır.
+        const mobile = isMobile();
+        const bottom = mobile ? Math.round(window.innerHeight * 0.42 + 92) : 32;
+        map.fitBounds(L.latLngBounds(routePoints), { paddingTopLeft: [24, mobile ? 190 : 32], paddingBottomRight: [64, bottom], maxZoom: 15, animate: false });
+        drawDirectionArrows(routePoints);
       } else if (selectedStopId && selectedStopId !== previousSelectedStopId) {
         const stop = stops.find((item) => String(item.id) === selectedStopId);
         const point = coordinates(stop);

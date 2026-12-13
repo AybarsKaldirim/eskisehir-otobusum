@@ -1,4 +1,4 @@
-import { nearestStops, planJourneys } from './journey.js';
+import { nearestStops, planJourneys, predictedSeconds, isLivePrediction, rideSecondsAlong, STALE_SECONDS } from './journey.js';
 
 // Initialize Vercel Web Analytics
 (function() {
@@ -27,6 +27,12 @@ const USER_LOCATION_FRESH_MS = 2 * 60_000;
 const DATA_CACHE = 'eskisehir-transit-data-v1';
 const DATA_CACHE_KEY = '/__transit-data.json';
 const DATA_MAX_AGE_MS = 12 * 60 * 60_000;
+const PLACE_INFO = {
+  home: { name: 'Ev', go: 'Eve git', at: 'Evde', there: 'Evdesiniz', kicker: 'Eve dönüş önerisi', pick: 'Haritada evinizin yerine dokunun.' },
+  work: { name: 'İş', go: 'İşe git', at: 'İşte', there: 'İştesiniz', kicker: 'İşe gidiş önerisi', pick: 'Haritada iş yerinizin yerine dokunun.' }
+};
+const AT_PLACE_KM = 0.4;
+const SUGGESTION_FRESH_MS = 90_000;
 const $ = (selector) => document.querySelector(selector);
 
 const state = {
@@ -40,6 +46,8 @@ const state = {
   selectedRoute: null,
   nearest: null,
   arrivals: [],
+  arrivalsServerTime: null,
+  arrivalsFetchedAt: null,
   arrivalsLoading: false,
   arrivalsError: '',
   lastUpdate: null,
@@ -59,7 +67,13 @@ const state = {
   requestId: 0,
   userLocation: null,
   nearestStop: null,
-  locating: false
+  locating: false,
+  places: readStored('eskisehir-places', {}),
+  placeEditing: null,
+  destinationLabel: '',
+  suggestion: null,
+  suggestionToken: 0,
+  routeContext: null
 };
 
 function readStored(key, fallback) {
@@ -190,7 +204,8 @@ function populateRouteSelect() {
 
 function syncMap() {
   const route = state.mode === 'route' ? state.selectedRoute : null;
-  const stop = state.mode === 'stop' ? state.selectedStop : null;
+  const stop = state.mode === 'stop' ? state.selectedStop
+    : state.mode === 'route' && state.routeContext ? stopById(state.routeContext.stopId) : null;
   if (state.map) {
     state.map.update({
       route,
@@ -200,7 +215,8 @@ function syncMap() {
       origin: state.originPoint,
       destination: state.destinationPoint,
       pickMode: state.mapPickMode,
-      showNearest: state.mode === 'home' && state.activePanel === 'map'
+      showNearest: state.mode === 'home' && state.activePanel === 'map',
+      places: state.places
     });
   }
   const select = $('#route-select');
@@ -217,6 +233,7 @@ function syncMap() {
     status.textContent = state.mapPickMode === 'origin'
       ? 'Başlangıç noktasını seçmek için haritaya dokunun.'
       : state.mapPickMode === 'destination' ? 'Varış noktasını seçmek için haritaya dokunun.'
+      : PLACE_INFO[state.mapPickMode] ? PLACE_INFO[state.mapPickMode].pick
       : route ? `${routeLabel(route)} hattının güzergâhı ve durakları`
       : stop ? `Durak ${stopLabel(stop)} seçildi`
       : state.originPoint && state.destinationPoint ? 'Başlangıç ve varış noktaları seçildi.'
@@ -375,17 +392,15 @@ function routeStops(route) {
 }
 
 function arrivalValue(item) {
-  const seconds = Number(item?.eta?.tt);
-  if (item?.in || !Number.isFinite(seconds) || seconds <= 0) return { main: '<1', unit: 'dakikadan az', seconds: 0, soon: true };
-  if (seconds < 3600) return { main: String(Math.ceil(seconds / 60)), unit: 'dakika içinde', seconds, soon: seconds < 300 };
-  const timestamp = Number(item.pt);
-  if (Number.isFinite(timestamp) && timestamp > 0) {
-    return {
-      main: new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp * 1000)),
-      unit: 'tahmini saat', seconds, soon: false
-    };
-  }
-  return { main: '—', unit: 'saat bilgisi yok', seconds: Number.MAX_SAFE_INTEGER, soon: false };
+  const raw = item?.in ? 0 : predictedSeconds(item, state.arrivalsServerTime);
+  // Saati çoktan geçmiş kayıt: otobüs geçmiş ya da sefer yapılmamış. "1 dakikadan az" diye gösterme.
+  if (raw === null || raw < -STALE_SECONDS) return null;
+  const seconds = Math.max(0, raw);
+  if (seconds < 60) return { main: '<1', unit: 'dakikadan az', seconds, soon: true };
+  // Aşağı yuvarla: "3 dk" dediğimizde en az 3 dakikan var, otobüsü kaçırtmayalım.
+  if (seconds < 3600) return { main: String(Math.floor(seconds / 60)), unit: 'dakika içinde', seconds, soon: seconds < 300 };
+  const at = (state.arrivalsFetchedAt || Date.now()) + seconds * 1000;
+  return { main: new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' }).format(new Date(at)), unit: 'tahmini saat', seconds, soon: false };
 }
 
 function allArrivals() {
@@ -394,7 +409,7 @@ function allArrivals() {
     const route = routeById(group.id);
     for (const item of group.tt || []) {
       const value = arrivalValue(item);
-      if (value.main === '—') continue;
+      if (!value) continue;
       arrivals.push({ route, group, item, value });
     }
   }
@@ -404,16 +419,18 @@ function allArrivals() {
 function renderArrivalCard(entry) {
   const route = entry.route;
   const item = entry.item;
-  const live = item.uid !== null && item.uid !== undefined;
+  const live = isLivePrediction(item);
+  const assigned = !live && item.uid !== null && item.uid !== undefined;
   const value = entry.value;
   const line = route ? routeLabel(route) : `Hat ${entry.group.id}`;
   const direction = routeDescription(route);
   const updated = state.lastUpdate ? `Son kontrol ${new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' }).format(state.lastUpdate)}` : '';
-  return `<article class="arrival-card">
-    <div class="arrival-route"><span class="route-number">${escapeHtml(line)}</span><span class="arrival-route-copy"><strong>${escapeHtml(direction || `${line} hattı`)}</strong><span>${live ? 'Araç bilgisi alındı' : 'Tarife bilgisi'}</span></span></div>
+  const routeId = route ? route.id : entry.group.id;
+  return `<button type="button" class="arrival-card" data-action="arrival-route" data-id="${escapeHtml(routeId)}" data-eta="${Math.round(value.seconds)}" aria-label="${escapeHtml(`${line} ${direction || ''}, ${value.main} ${value.unit}. Güzergâhı ve yönü görmek için dokunun.`)}">
+    <div class="arrival-route"><span class="route-number">${escapeHtml(line)}</span><span class="arrival-route-copy"><strong>${escapeHtml(direction || `${line} hattı`)}</strong><span>${live ? 'Aracın konumuna göre' : assigned ? 'Araç belli, saat tarifeye göre' : 'Tarife bilgisi'}</span></span></div>
     <div class="eta ${value.soon ? 'is-soon' : ''}" aria-label="${escapeHtml(`${value.main} ${value.unit}`)}"><strong>${escapeHtml(value.main)}</strong><span>${escapeHtml(value.unit)}</span></div>
-    <div class="arrival-meta"><span class="${live ? 'live-tag' : 'schedule-tag'}">${live ? 'Canlı araç tahmini' : 'Tarifeye göre'}</span><span>${escapeHtml(updated)}</span></div>
-  </article>`;
+    <div class="arrival-meta"><span class="${live ? 'live-tag' : 'schedule-tag'}">${live ? 'Canlı araç tahmini' : 'Tarifeye göre'}</span><span>${escapeHtml(updated)}</span><span class="arrival-more">Güzergâh ›</span></div>
+  </button>`;
 }
 
 function renderStopPanel() {
@@ -448,17 +465,71 @@ function renderStopPanel() {
     ${arrivalContent}${routeContent}`;
 }
 
+function stopTitle(stop) {
+  return stopDescription(stop) || `Durak ${stopLabel(stop)}`;
+}
+
 function renderRoutePanel() {
   const route = state.selectedRoute;
   if (!route) return '';
-  const stops = routeStops(route);
   const direction = routeDescription(route);
   const favorite = state.favoriteRoutes.has(String(route.id));
-  const stopButtons = stops.map((stop) => `<button class="stop-button" type="button" data-action="select-stop" data-id="${escapeHtml(stop.id)}"><span class="stop-number">${escapeHtml(stopLabel(stop))}</span><span class="result-copy"><strong>${escapeHtml(stopDescription(stop) || `Durak ${stopLabel(stop)}`)}</strong><span>Bu duraktaki otobüsleri görün</span></span><span class="result-arrow" aria-hidden="true">›</span></button>`).join('');
-  return `<div class="detail-heading"><button class="back-button" type="button" data-action="home" aria-label="Aramaya dön">‹</button><div><h2>${escapeHtml(routeLabel(route))} otobüsü</h2><p>${escapeHtml(direction || `${stops.length} durak · güzergâh haritada gösteriliyor`)}</p></div></div>
+  const context = state.routeContext && String(state.routeContext.routeId) === String(route.id) ? state.routeContext : null;
+  const fromStop = context ? stopById(context.stopId) : null;
+  const ids = Array.isArray(route.s) ? route.s.map(String) : [];
+  const fromIndex = fromStop ? ids.indexOf(String(fromStop.id)) : -1;
+  const lastStop = stopById(ids[ids.length - 1]);
+  const firstStop = stopById(ids[0]);
+  const rides = fromIndex >= 0 ? rideSecondsAlong(route, fromIndex, state.patterns) : new Map();
+  // Otobüsün bindiğin durağa geliş anı: tıklanan kartın tahmini; yoksa yalnız "+dk" gösterilir.
+  const boardAt = context && Number.isFinite(context.etaSeconds) ? context.at + context.etaSeconds * 1000 : null;
+  const clock = (ms) => new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' }).format(new Date(ms));
+
+  const seen = new Set();
+  const rows = [];
+  ids.forEach((id, index) => {
+    if (seen.has(id)) return;
+    const stop = stopById(id);
+    if (!stop) return;
+    seen.add(id);
+    let status = '';
+    let note = 'Bu duraktaki otobüsleri görün';
+    let time = '';
+    if (fromIndex >= 0) {
+      if (index < fromIndex) { status = 'is-passed'; note = 'Geçtiği durak'; }
+      else if (index === fromIndex) { status = 'is-boarding'; note = boardAt ? `Buradan binersiniz · otobüs ${clock(boardAt)}` : 'Buradan binersiniz'; }
+      else {
+        status = 'is-ahead';
+        const ride = rides.get(index);
+        if (Number.isFinite(ride)) {
+          time = boardAt ? clock(boardAt + ride * 1000) : `+${Math.max(1, Math.round(ride / 60))} dk`;
+          note = `${Math.max(1, Math.round(ride / 60))} dk yolculuk`;
+        }
+      }
+    }
+    rows.push(`<button class="stop-button route-stop ${status}" type="button" data-action="select-stop" data-id="${escapeHtml(stop.id)}"><span class="route-stop-dot" aria-hidden="true"></span><span class="stop-number">${escapeHtml(stopLabel(stop))}</span><span class="result-copy"><strong>${escapeHtml(stopTitle(stop))}</strong><span>${escapeHtml(note)}</span></span>${time ? `<span class="route-stop-time">${escapeHtml(time)}</span>` : '<span class="result-arrow" aria-hidden="true">›</span>'}</button>`);
+  });
+
+  const back = fromStop
+    ? `<button class="back-button" type="button" data-action="back-to-stop" data-id="${escapeHtml(fromStop.id)}" aria-label="Durak ${escapeHtml(stopLabel(fromStop))} sayfasına dön">‹</button>`
+    : `<button class="back-button" type="button" data-action="home" aria-label="Aramaya dön">‹</button>`;
+  // Yön hattın adından okunur ("ODUNPAZARI - ÇAMLICA H.BAHÇE" -> ÇAMLICA H.BAHÇE); yoksa son durak.
+  const parts = (direction || '').split(/\s+[-–]\s+/).map((part) => part.trim()).filter(Boolean);
+  const towards = parts.length > 1 ? parts[parts.length - 1] : lastStop ? stopTitle(lastStop) : '';
+  const from = parts.length > 1 ? parts[0] : firstStop ? stopTitle(firstStop) : '';
+  const directionBox = towards
+    ? `<div class="direction-box"><span class="direction-arrow" aria-hidden="true">→</span><span><small>Bu otobüsün yönü</small><strong>${escapeHtml(towards)}</strong><span>${from ? `${escapeHtml(from)} çıkışlı · ` : ''}${seen.size} durak · haritada oklarla gösteriliyor</span></span></div>`
+    : '';
+  const hint = fromStop
+    ? ''
+    : `<div class="hint-box"><strong>Hangi duraktan bineceksiniz?</strong>Haritadaki bir durağa ya da aşağıdaki durak adına dokunun.</div>`;
+  const listTitle = fromStop ? 'Güzergâh ve tahmini varış saatleri' : 'Hat üzerindeki duraklar';
+  return `<div class="detail-heading">${back}<div><h2>${escapeHtml(routeLabel(route))} otobüsü</h2><p>${escapeHtml(direction || `${seen.size} durak · güzergâh haritada gösteriliyor`)}</p></div></div>
+    ${directionBox}
     <div class="detail-actions"><button class="action-button ${favorite ? 'is-favorite' : ''}" type="button" data-action="favorite-route" aria-pressed="${favorite}">${iconStar(favorite)}<span>${favorite ? 'Sık kullandıklarımdan çıkar' : 'Sık kullandıklarıma ekle'}</span></button></div>
-    <div class="hint-box"><strong>Hangi duraktan bineceksiniz?</strong>Haritadaki bir durağa ya da aşağıdaki durak adına dokunun.</div>
-    <h3 class="panel-subheading">Hat üzerindeki duraklar</h3><div class="route-stop-list">${stopButtons || '<div class="empty-box">Bu hat için durak listesi bulunamadı.</div>'}</div>`;
+    ${hint}
+    <h3 class="panel-subheading">${listTitle}</h3><div class="route-stop-list">${rows.join('') || '<div class="empty-box">Bu hat için durak listesi bulunamadı.</div>'}</div>
+    ${fromStop && rides.size ? '<p class="field-help">Varış saatleri tarifedeki ortalama yolculuk süresine göre yaklaşıktır; trafik değiştirebilir.</p>' : ''}`;
 }
 
 function renderPanel() {
@@ -522,7 +593,8 @@ function renderJourneyControls() {
   if (!origin || !destination || !button || !picker || !destinationPicker || !help || !results) return;
 
   origin.textContent = state.originPoint ? state.originSource : 'Konumunuzu kullanın ya da haritadan başlangıç seçin.';
-  destination.textContent = state.destinationPoint ? 'Haritada seçilen varış yeri' : 'Haritada gitmek istediğiniz yere dokunun.';
+  destination.textContent = state.destinationPoint ? (state.destinationLabel || 'Haritada seçilen varış yeri') : 'Haritada gitmek istediğiniz yere dokunun.';
+  renderPlaces();
   button.disabled = !state.destinationPoint || state.journeyLoading;
   button.textContent = state.journeyLoading ? 'Seferler aranıyor…' : 'Buraya nasıl giderim?';
   picker.setAttribute('aria-pressed', String(state.mapPickMode === 'origin'));
@@ -545,6 +617,16 @@ function renderJourneyControls() {
 }
 
 function handleMapPoint(point) {
+  if (PLACE_INFO[state.mapPickMode]) {
+    const type = state.mapPickMode;
+    state.mapPickMode = 'browse';
+    state.activePanel = 'journey';
+    savePlace(type, point);
+    syncMap();
+    renderJourneyControls();
+    syncPresentation();
+    return;
+  }
   state.journeyOptions = [];
   state.journeyError = '';
   if (state.mapPickMode === 'origin') {
@@ -555,6 +637,7 @@ function handleMapPoint(point) {
     announce('Başlangıç noktası seçildi.');
   } else if (state.mapPickMode === 'destination') {
     state.destinationPoint = point;
+    state.destinationLabel = '';
     state.activePanel = 'journey';
     state.mapPickMode = 'browse';
     announce('Varış noktası seçildi. “Buraya nasıl giderim?” düğmesine basın.');
@@ -588,6 +671,25 @@ function pickDestinationOnMap() {
   announce('Haritada varış noktanıza dokunun.');
 }
 
+function revealJourneyResults() {
+  if (!state.journeyOptions.length) return;
+  requestAnimationFrame(() => $('#journey-results')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+}
+
+async function computeJourney(origin, destination) {
+  const starts = nearestStops(origin, state.stops, 3);
+  const arrivalsByStop = new Map();
+  await Promise.all(starts.map(async ({ stop }) => {
+    try {
+      const response = await fetchJson(`/online/stop/${encodeURIComponent(stop.id)}`);
+      arrivalsByStop.set(String(stop.id), { items: response.r || [], fetchedAt: Date.now(), serverTime: Number(response.tm) || null });
+    } catch {
+      arrivalsByStop.set(String(stop.id), { items: [], fetchedAt: Date.now() });
+    }
+  }));
+  return planJourneys({ origin, destination, stops: state.stops, routes: state.routes, patterns: state.patterns, arrivalsByStop });
+}
+
 async function calculateJourney() {
   if (!state.originPoint || !state.destinationPoint) return;
   state.journeyLoading = true;
@@ -595,24 +697,7 @@ async function calculateJourney() {
   state.journeyOptions = [];
   renderJourneyControls();
   try {
-    const starts = nearestStops(state.originPoint, state.stops, 3);
-    const arrivalsByStop = new Map();
-    await Promise.all(starts.map(async ({ stop }) => {
-      try {
-        const response = await fetchJson(`/online/stop/${encodeURIComponent(stop.id)}`);
-        arrivalsByStop.set(String(stop.id), { items: response.r || [], fetchedAt: Date.now() });
-      } catch {
-        arrivalsByStop.set(String(stop.id), { items: [], fetchedAt: Date.now() });
-      }
-    }));
-    const result = planJourneys({
-      origin: state.originPoint,
-      destination: state.destinationPoint,
-      stops: state.stops,
-      routes: state.routes,
-      patterns: state.patterns,
-      arrivalsByStop
-    });
+    const result = await computeJourney(state.originPoint, state.destinationPoint);
     state.journeyOptions = result.options;
     if (!result.options.length) state.journeyError = 'Yakınınızda uygun sefer bulamadık. Başlangıç veya varış noktasını bir durağa yaklaştırıp yeniden deneyin.';
   } catch {
@@ -620,6 +705,7 @@ async function calculateJourney() {
   } finally {
     state.journeyLoading = false;
     renderJourneyControls();
+    revealJourneyResults();
   }
 }
 
@@ -644,6 +730,7 @@ function planJourney() {
   state.journeyError = '';
   renderJourneyControls();
   navigator.geolocation.getCurrentPosition((position) => {
+    rememberUserLocation(position);
     state.originPoint = { latitude: position.coords.latitude, longitude: position.coords.longitude };
     state.originSource = 'Mevcut konumunuz';
     state.mapPickMode = 'browse';
@@ -666,6 +753,8 @@ async function loadArrivals(stopId) {
     const payload = await fetchJson(`/online/stop/${encodeURIComponent(stopId)}`);
     if (requestId !== state.requestId || String(state.selectedStop?.id) !== String(stopId)) return;
     state.arrivals = Array.isArray(payload.r) ? payload.r : [];
+    state.arrivalsServerTime = Number(payload.tm) || null;
+    state.arrivalsFetchedAt = Date.now();
     state.lastUpdate = new Date();
     state.arrivalsError = payload.error ? 'Tahmin verisi şu anda sunulamıyor.' : '';
   } catch (error) {
@@ -706,9 +795,10 @@ function selectStop(id) {
   window.scrollTo({ top: $('#panel-section').offsetTop - 16, behavior: 'smooth' });
 }
 
-function selectRoute(id) {
+function selectRoute(id, context = null) {
   const route = routeById(id);
   if (!route) return;
+  state.routeContext = context ? { routeId: route.id, ...context } : null;
   clearInterval(state.refreshTimer);
   state.requestId++;
   state.mode = 'route';
@@ -722,6 +812,7 @@ function selectRoute(id) {
   $('#clear-search').hidden = true;
   render();
   window.scrollTo({ top: $('#map-section').offsetTop - 16, behavior: 'smooth' });
+  if (context) requestAnimationFrame(() => $('.route-stop.is-boarding')?.scrollIntoView({ block: 'center' }));
 }
 
 function goHome() {
@@ -805,6 +896,7 @@ function locateUser({ auto = false } = {}) {
       if (!auto) announce('Konumunuz Eskişehir dışında görünüyor.');
       return;
     }
+    updateSuggestion();
     if (auto) {
       // Kullanıcı bu arada haritayı kaydırdıysa ya da bir şey seçtiyse ekranı zıplatma.
       if (state.mode === 'home' && state.mapPickMode === 'browse') state.map.focusUser({ onlyIfUntouched: true });
@@ -822,6 +914,195 @@ function locateUser({ auto = false } = {}) {
       ? 'Konum izni kapalı. Ayarlar › Gizlilik › Konum Servisleri’nden izin verebilirsiniz.'
       : 'Konumunuz alınamadı. Biraz sonra yeniden deneyin.');
   }, { enableHighAccuracy: true, timeout: 12_000, maximumAge: 30_000 });
+}
+
+function placeIcon(type) {
+  return type === 'home'
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11 12 4l8.5 7"></path><path d="M6 9.5V20h12V9.5M10 20v-5.5h4V20"></path></svg>'
+    : '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="7.5" width="17" height="12" rx="2"></rect><path d="M9 7.5V5.5a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 5.5v2M3.5 12.5h17"></path></svg>';
+}
+
+function placeLabel(point) {
+  const nearest = nearestStopTo(point);
+  if (!nearest) return 'Kayıtlı adres';
+  return `${stopDescription(nearest.stop) || `Durak ${stopLabel(nearest.stop)}`} yakını`;
+}
+
+function renderPlaces() {
+  const box = $('#place-shortcuts');
+  if (!box) return;
+  box.innerHTML = Object.entries(PLACE_INFO).map(([type, info]) => {
+    const place = state.places[type];
+    if (place && state.placeEditing !== type) {
+      return `<div class="place-card">
+        <button class="place-go" type="button" data-action="go-place" data-type="${type}">${placeIcon(type)}<span><strong>${escapeHtml(info.go)}</strong><small>${escapeHtml(place.label || 'Kayıtlı adres')}</small></span></button>
+        <button class="place-edit" type="button" data-action="edit-place" data-type="${type}" aria-label="${escapeHtml(info.name)} adresini değiştir">Değiştir</button>
+      </div>`;
+    }
+    const editing = Boolean(place);
+    return `<div class="place-card is-empty">
+      <p class="place-empty-title">${placeIcon(type)}<span>${editing ? `${escapeHtml(info.name)} adresini değiştir` : `${escapeHtml(info.name)} adresinizi kaydedin`}</span></p>
+      <div class="place-empty-actions">
+        <button type="button" data-action="place-here" data-type="${type}">Şu an buradayım</button>
+        <button type="button" data-action="place-pick" data-type="${type}">Haritadan seç</button>
+        ${editing ? `<button type="button" class="place-delete" data-action="place-delete" data-type="${type}">Sil</button><button type="button" data-action="place-cancel" data-type="${type}">Vazgeç</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function storePlaces() {
+  localStorage.setItem('eskisehir-places', JSON.stringify(state.places));
+}
+
+function savePlace(type, point) {
+  if (!PLACE_INFO[type]) return;
+  state.places = { ...state.places, [type]: { latitude: point.latitude, longitude: point.longitude, label: placeLabel(point) } };
+  state.placeEditing = null;
+  storePlaces();
+  announce(`${PLACE_INFO[type].name} adresi kaydedildi.`);
+  renderPlaces();
+  syncMap();
+  updateSuggestion();
+}
+
+function deletePlace(type) {
+  if (!state.places[type]) return;
+  const next = { ...state.places };
+  delete next[type];
+  state.places = next;
+  state.placeEditing = null;
+  storePlaces();
+  announce(`${PLACE_INFO[type].name} adresi silindi.`);
+  renderPlaces();
+  syncMap();
+  updateSuggestion();
+}
+
+function placeHere(type) {
+  if (state.userLocation && Date.now() - state.userLocation.at < USER_LOCATION_FRESH_MS) {
+    savePlace(type, state.userLocation);
+    return;
+  }
+  if (!navigator.geolocation) {
+    announce('Bu cihaz konum bulmayı desteklemiyor. Haritadan seçebilirsiniz.');
+    return;
+  }
+  announce('Konumunuz alınıyor…');
+  navigator.geolocation.getCurrentPosition((position) => {
+    rememberUserLocation(position);
+    savePlace(type, { latitude: position.coords.latitude, longitude: position.coords.longitude });
+  }, (error) => {
+    announce(error.code === 1 ? 'Konum izni kapalı. Haritadan seçebilirsiniz.' : 'Konumunuz alınamadı. Haritadan seçebilirsiniz.');
+  }, { enableHighAccuracy: true, timeout: 12_000, maximumAge: 30_000 });
+}
+
+function pickPlaceOnMap(type) {
+  state.activePanel = 'map';
+  state.mapPickMode = type;
+  syncMap();
+  renderJourneyControls();
+  syncPresentation();
+  window.scrollTo({ top: $('#map-section').offsetTop - 12, behavior: 'smooth' });
+  announce(PLACE_INFO[type].pick);
+}
+
+function goToPlace(type) {
+  const place = state.places[type];
+  if (!place) return;
+  const info = PLACE_INFO[type];
+  if (state.userLocation && Date.now() - state.userLocation.at < USER_LOCATION_FRESH_MS && haversineKm(state.userLocation, place) < AT_PLACE_KM) {
+    announce(`${info.there}, otobüse gerek yok.`);
+    return;
+  }
+  clearInterval(state.refreshTimer);
+  state.mode = 'home';
+  state.selectedStop = null;
+  state.selectedRoute = null;
+  state.activePanel = 'journey';
+  state.destinationPoint = { latitude: place.latitude, longitude: place.longitude };
+  state.destinationLabel = `${info.name} (${place.label || 'kayıtlı adres'})`;
+  state.originPoint = null;
+  state.originSource = '';
+  state.journeyOptions = [];
+  state.journeyError = '';
+  render();
+  planJourney();
+}
+
+// Nereye gitmek istediğini tahmin et: işteysen ev; evdeysen sabah/öğlen iş (akşam evdeyken öneri yok);
+// ikisi de değilse sabah iş, öğleden sonra ev.
+function suggestedPlace(location) {
+  const { home, work } = state.places;
+  const hour = new Date().getHours();
+  const near = (place) => place && haversineKm(location, place) < AT_PLACE_KM;
+  if (near(home)) return work && hour >= 4 && hour < 14 ? 'work' : null;
+  if (near(work)) return home ? 'home' : null;
+  if (home && work) return hour >= 4 && hour < 12 ? 'work' : 'home';
+  return home ? 'home' : work ? 'work' : null;
+}
+
+function suggestionContent(type, option) {
+  const info = PLACE_INFO[type];
+  const label = info.name;
+  if (!option) return { label, kicker: info.kicker, title: info.go, detail: 'Şu an uygun sefer bulunamadı · seçenekler için dokunun' };
+  const leg = option.legs[0];
+  const waitMinutes = Math.max(0, Math.floor((leg.departureMs - Date.now()) / 60_000));
+  const clock = (ms) => new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit' }).format(new Date(ms));
+  const when = waitMinutes < 1 ? 'şimdi geliyor' : waitMinutes < 60 ? `${waitMinutes} dk sonra` : `kalkış ${clock(leg.departureMs)}`;
+  const lines = option.legs.map((item) => routeLabel(item.route)).join(' → ');
+  const stopName = stopDescription(leg.fromStop) || `Durak ${stopLabel(leg.fromStop)}`;
+  return {
+    label,
+    kicker: info.kicker,
+    title: `${lines} · ${when}`,
+    detail: `${stopName} durağından · ${info.at} ~${clock(option.arrivalMs)}`
+  };
+}
+
+async function updateSuggestion() {
+  const token = ++state.suggestionToken;
+  const location = state.userLocation;
+  const type = location ? suggestedPlace(location) : null;
+  if (!type || !state.stops.length) {
+    state.suggestion = null;
+    state.map?.setSuggestion(null);
+    return;
+  }
+  const destination = state.places[type];
+  try {
+    const result = await computeJourney(location, destination);
+    if (token !== state.suggestionToken) return;
+    state.suggestion = { type, origin: { latitude: location.latitude, longitude: location.longitude }, options: result.options, at: Date.now() };
+    state.map?.setSuggestion(suggestionContent(type, result.options[0]));
+  } catch {
+    if (token === state.suggestionToken) state.map?.setSuggestion(null);
+  }
+}
+
+function openSuggestion() {
+  const suggestion = state.suggestion;
+  if (!suggestion) return;
+  const place = state.places[suggestion.type];
+  if (!place) return;
+  if (Date.now() - suggestion.at > SUGGESTION_FRESH_MS) {
+    goToPlace(suggestion.type);
+    return;
+  }
+  const info = PLACE_INFO[suggestion.type];
+  clearInterval(state.refreshTimer);
+  state.mode = 'home';
+  state.selectedStop = null;
+  state.selectedRoute = null;
+  state.activePanel = 'journey';
+  state.originPoint = suggestion.origin;
+  state.originSource = 'Mevcut konumunuz';
+  state.destinationPoint = { latitude: place.latitude, longitude: place.longitude };
+  state.destinationLabel = `${info.name} (${place.label || 'kayıtlı adres'})`;
+  state.journeyOptions = suggestion.options;
+  state.journeyError = suggestion.options.length ? '' : 'Şu an uygun sefer bulamadık. Biraz sonra yeniden deneyin.';
+  render();
+  revealJourneyResults();
 }
 
 function findNearby() {
@@ -934,6 +1215,16 @@ $('#main-content').addEventListener('click', (event) => {
   else if (action === 'favorite-route') toggleFavoriteRoute();
   else if (action === 'journey-route') selectRoute(button.dataset.id);
   else if (action === 'refresh' && state.selectedStop) loadArrivals(state.selectedStop.id);
+  else if (action === 'arrival-route' && state.selectedStop) {
+    selectRoute(button.dataset.id, { stopId: state.selectedStop.id, etaSeconds: Number(button.dataset.eta), at: state.arrivalsFetchedAt || Date.now() });
+  }
+  else if (action === 'back-to-stop') selectStop(button.dataset.id);
+  else if (action === 'go-place') goToPlace(button.dataset.type);
+  else if (action === 'edit-place') { state.placeEditing = button.dataset.type; renderPlaces(); }
+  else if (action === 'place-cancel') { state.placeEditing = null; renderPlaces(); }
+  else if (action === 'place-delete') deletePlace(button.dataset.type);
+  else if (action === 'place-here') placeHere(button.dataset.type);
+  else if (action === 'place-pick') pickPlaceOnMap(button.dataset.type);
 });
 
 $('#pick-origin').addEventListener('click', pickOriginOnMap);
@@ -968,6 +1259,8 @@ document.addEventListener('visibilitychange', () => {
   if (state.mode === 'stop' && state.selectedStop && !state.arrivalsLoading && (!state.lastUpdate || Date.now() - state.lastUpdate > 10_000)) {
     loadArrivals(state.selectedStop.id);
   }
+  // Uygulamaya dönünce konum ve öneri bayatsa tazele.
+  if (state.map && state.userLocation && Date.now() - state.userLocation.at > 2 * 60_000) locateUser({ auto: true });
 });
 
 async function readCachedData() {
@@ -1030,7 +1323,7 @@ async function init() {
     render();
     try {
       const { createTransitMap } = await import('./map.js');
-      state.map = createTransitMap({ element: $('#transit-map'), stops: state.stops, onSelectStop: selectStop, onPickPoint: handleMapPoint, onLocate: () => locateUser() });
+      state.map = createTransitMap({ element: $('#transit-map'), stops: state.stops, onSelectStop: selectStop, onPickPoint: handleMapPoint, onLocate: () => locateUser(), onSuggestion: openSuggestion });
       syncMap();
       const params = new URLSearchParams(location.search);
       const stopId = params.get('stop');
